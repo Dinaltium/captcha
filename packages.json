@@ -1,0 +1,14 @@
+{
+  "conda_env": "tfenv",
+  "python_requirements": "Scripts/requirements.txt",
+  "python_requirements_helper": "Scripts/requirements.py",
+  "frontend": {
+    "path": "frontend",
+    "install": "npm install",
+    "start": "npm run dev"
+  },
+  "backend": {
+    "start": "conda activate tfenv && python backend\\python\\api.py",
+    "models_dir": "backend\\models"
+  }
+}

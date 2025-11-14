@@ -1,249 +1,852 @@
 """
-Captcha Solver Module
-Uses the trained ML model to predict captcha text from images
-Model: CNN-RNN with CTC loss, 80x160 grayscale input, 6-character output
+Flask Backend API for VTU Results Fetcher with AI CAPTCHA Recognition
+Integrates the trained CRNN model for automatic CAPTCHA solving
 """
-import numpy as np
+from flask import Flask, request, jsonify
+from flask_cors import CORS
+import sys
+import os
 import json
-import cv2
-from tensorflow import keras
-import tensorflow as tf
+import numpy as np
 from PIL import Image
 import io
+import base64
+
+# Add parent directory to path for imports
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import threading
+import re
+import time
+
+# TensorFlow imports
+import tensorflow as tf
+from tensorflow import keras
+
+app = Flask(__name__)
+CORS(app)
+
+# Store active sessions
+active_sessions = {}
+
+# ============================================================================
+# CAPTCHA MODEL CONFIGURATION
+# ============================================================================
+
+class CAPTCHARecognizer:
+    """AI-powered CAPTCHA recognition using trained CRNN model"""
+    
+    def __init__(self, model_path, config_path):
+        """
+        Initialize CAPTCHA recognizer
+        
+        Args:
+            model_path: Path to trained Keras model (.keras file)
+            config_path: Path to model configuration JSON
+        """
+        self.model = None
+        self.config = None
+        self.char_to_int = None
+        self.int_to_char = None
+        self.model_loaded = False
+        
+        try:
+            # Load configuration
+            with open(config_path, 'r') as f:
+                self.config = json.load(f)
+            
+            # Load character mappings
+            config_dir = os.path.dirname(config_path)
+            with open(os.path.join(config_dir, 'char_to_int.json'), 'r') as f:
+                self.char_to_int = json.load(f)
+            with open(os.path.join(config_dir, 'int_to_char.json'), 'r') as f:
+                # Convert string keys to int
+                int_to_char_raw = json.load(f)
+                self.int_to_char = {int(k): v for k, v in int_to_char_raw.items()}
+            
+            # Load model
+            self.model = keras.models.load_model(model_path, compile=False)
+            
+            # Extract config values
+            self.img_height = self.config['img_height']
+            self.img_width = self.config['img_width']
+            self.captcha_length = self.config['captcha_length']
+            self.characters = self.config['characters']
+            self.num_classes = self.config['num_classes']
+            
+            self.model_loaded = True
+            print("✓ CAPTCHA Recognition Model loaded successfully")
+            print(f"  - Image size: {self.img_height}×{self.img_width}")
+            print(f"  - Expected length: {self.captcha_length}")
+            print(f"  - Character set size: {len(self.characters)}")
+            print(f"  - Model accuracy: {self.config.get('char_accuracy', 0)*100:.2f}%")
+            
+        except Exception as e:
+            print(f"⚠️  Failed to load CAPTCHA model: {e}")
+            print("   CAPTCHA recognition will not be available")
+            self.model_loaded = False
+    
+    def preprocess_image(self, image_data):
+        """
+        Preprocess image for model input
+        
+        Args:
+            image_data: PIL Image or numpy array or bytes
+            
+        Returns:
+            numpy array of shape (1, height, width, 1)
+        """
+        # Convert to PIL Image if needed
+        if isinstance(image_data, bytes):
+            image = Image.open(io.BytesIO(image_data))
+        elif isinstance(image_data, np.ndarray):
+            image = Image.fromarray(image_data)
+        else:
+            image = image_data
+        
+        # Convert to grayscale
+        if image.mode != 'L':
+            image = image.convert('L')
+        
+        # Resize to model input size
+        image = image.resize((self.img_width, self.img_height))
+        
+        # Convert to numpy array
+        img_array = np.array(image, dtype=np.float32)
+        
+        # Add batch and channel dimensions: (height, width) -> (1, height, width, 1)
+        img_array = np.expand_dims(img_array, axis=-1)
+        img_array = np.expand_dims(img_array, axis=0)
+        
+        return img_array
+    
+    def decode_predictions(self, predictions):
+        """
+        Decode CTC predictions to text
+        
+        Args:
+            predictions: Model output logits of shape (batch, timesteps, num_classes)
+            
+        Returns:
+            List of decoded text strings
+        """
+        # Apply softmax to get probabilities
+        probs = tf.nn.softmax(predictions, axis=-1).numpy()
+
+        # Get input length for CTC decoder (all sequences have same length)
+        input_len = np.ones(probs.shape[0]) * probs.shape[1]
+
+        # CTC greedy decode
+        try:
+            decoded = keras.backend.ctc_decode(
+                probs,
+                input_length=input_len,
+                greedy=True
+            )[0][0].numpy()
+        except Exception:
+            # Fallback: use numpy argmax then collapse repeats
+            decoded = []
+            for b in range(probs.shape[0]):
+                seq = np.argmax(probs[b], axis=-1)
+                decoded.append(seq)
+            decoded = np.array(decoded, dtype=object)
+
+        # Convert indices to characters
+        texts = []
+        for row in decoded:
+            text = ""
+            for idx in row:
+                idx = int(idx)
+                if idx >= 0 and idx < len(self.characters):
+                    text += self.characters[idx]
+            # Truncate to expected length
+            texts.append(text[:self.captcha_length])
+
+        return texts
+
+    def _argmax_collapse(self, predictions):
+        """
+        Simple argmax + repeat-collapse + blank removal fallback.
+        Returns: decoded string
+        """
+        # predictions: numpy array (1, T, C)
+        probs = predictions
+        if isinstance(predictions, tf.Tensor):
+            probs = predictions.numpy()
+
+        seq = np.argmax(probs[0], axis=-1)
+        blank_idx = self.num_classes - 1 if hasattr(self, 'num_classes') else len(self.characters)
+
+        collapsed = []
+        last = None
+        for i in seq:
+            if i == last:
+                continue
+            if i == blank_idx:
+                last = i
+                continue
+            if 0 <= i < len(self.characters):
+                collapsed.append(self.characters[int(i)])
+            last = i
+
+        return ''.join(collapsed)[:self.captcha_length]
+
+    def _beam_decode(self, predictions, beam_width=5):
+        """
+        Use TensorFlow's CTC beam search decoder as a fallback.
+        Returns decoded string for first batch element or empty string on failure.
+        """
+        try:
+            # predictions shape: (batch, T, C)
+            logits = tf.math.log(tf.clip_by_value(predictions, 1e-9, 1.0))
+            # time-major for ctc: (T, batch, C)
+            inputs = tf.transpose(logits, [1, 0, 2])
+            decoded, _ = tf.nn.ctc_beam_search_decoder(inputs, sequence_length=tf.fill((predictions.shape[0],), predictions.shape[1]), beam_width=beam_width, top_paths=1)
+            dense_decoded = tf.sparse.to_dense(decoded[0], default_value=-1).numpy()
+            row = dense_decoded[0]
+            text = ''
+            for idx in row:
+                if int(idx) >= 0 and int(idx) < len(self.characters):
+                    text += self.characters[int(idx)]
+            return text[:self.captcha_length]
+        except Exception:
+            return ''
+    
+    def recognize(self, image_data):
+        """
+        Recognize CAPTCHA text from image
+        
+        Args:
+            image_data: Image data (PIL Image, numpy array, or bytes)
+            
+        Returns:
+            dict with 'success', 'text', 'confidence' keys
+        """
+        if not self.model_loaded:
+            return {
+                'success': False,
+                'error': 'Model not loaded',
+                'text': None,
+                'confidence': 0.0
+            }
+        
+        try:
+            # Preprocess image
+            img_array = self.preprocess_image(image_data)
+            
+            # Get predictions
+            predictions = self.model.predict(img_array, verbose=0)
+
+            # Primary decode (greedy)
+            texts = self.decode_predictions(predictions)
+
+            predicted_text = texts[0] if texts else ''
+
+            # Calculate confidence (average max probability per timestep)
+            probs = tf.nn.softmax(predictions[0], axis=-1).numpy()
+            confidence = float(np.mean(np.max(probs, axis=-1)))
+
+            # If length is wrong, try fallbacks
+            if len(predicted_text) != self.captcha_length:
+                print(f"⚠️  Greedy decode length {len(predicted_text)} != expected {self.captcha_length}. Trying beam/argmax fallbacks...")
+
+                # Try beam search
+                beam_text = self._beam_decode(predictions, beam_width=8)
+                if beam_text and len(beam_text) == self.captcha_length:
+                    print(f"✓ Beam decode success: {beam_text}")
+                    return {'success': True, 'text': beam_text, 'confidence': confidence, 'length': len(beam_text)}
+
+                # Try argmax collapse
+                arg_text = self._argmax_collapse(predictions)
+                if arg_text and len(arg_text) == self.captcha_length:
+                    print(f"✓ Argmax collapse success: {arg_text}")
+                    return {'success': True, 'text': arg_text, 'confidence': confidence, 'length': len(arg_text)}
+
+                # If none produced correct length, return best available (truncate/pad)
+                best_text = predicted_text
+                if len(best_text) < self.captcha_length:
+                    # pad with placeholder (could be random or 'X')
+                    best_text = best_text.ljust(self.captcha_length, 'X')
+                else:
+                    best_text = best_text[:self.captcha_length]
+
+                return {
+                    'success': True,
+                    'text': best_text,
+                    'confidence': confidence,
+                    'length': len(best_text)
+                }
+
+            return {
+                'success': True,
+                'text': predicted_text,
+                'confidence': confidence,
+                'length': len(predicted_text)
+            }
+            
+        except Exception as e:
+            return {
+                'success': False,
+                'error': str(e),
+                'text': None,
+                'confidence': 0.0
+            }
+    
+    def recognize_from_base64(self, base64_string):
+        """
+        Recognize CAPTCHA from base64 encoded image
+        
+        Args:
+            base64_string: Base64 encoded image string
+            
+        Returns:
+            dict with recognition results
+        """
+        try:
+            # Remove data URL prefix if present
+            if ',' in base64_string:
+                base64_string = base64_string.split(',')[1]
+            
+            # Decode base64
+            image_bytes = base64.b64decode(base64_string)
+            
+            # Recognize
+            return self.recognize(image_bytes)
+            
+        except Exception as e:
+            return {
+                'success': False,
+                'error': f'Base64 decode error: {str(e)}',
+                'text': None,
+                'confidence': 0.0
+            }
 
 
 class CaptchaSolver:
-    def __init__(self, model_path=None, char_map_path=None, int_char_path=None):
-        """Initialize the captcha solver with the trained model
-        
-        Model specifications:
-        - Input: 75x160 grayscale images
-        - Output: 6-character CAPTCHA
-        - Character set: 53 unique characters (no 0, O, I, l, 1)
-        - Architecture: CNN-RNN with CTC decoder
-        """
-        self.model = None
-        self.char_to_int = None
-        self.int_to_char = None
-        
-        # Model specifications (from training)
-        self.img_height = 75
-        self.img_width = 160
-        self.captcha_length = 6
-        
-        # Get the models directory path
-        import os
-        script_dir = os.path.dirname(os.path.abspath(__file__))
-        models_dir = os.path.join(os.path.dirname(script_dir), 'models')
-        
-        # Set default paths if not provided
-        if model_path is None:
-            model_path = os.path.join(models_dir, 'captcha_model_best.keras')
-        if char_map_path is None:
-            char_map_path = os.path.join(models_dir, 'char_to_int.json')
-        if int_char_path is None:
-            int_char_path = os.path.join(models_dir, 'int_to_char.json')
-        
-        # Try to load the model - use TF 2.15+ compatible loading
-        model_paths_to_try = [
-            model_path,
-            os.path.join(models_dir, 'captcha_model.keras'),
-            os.path.join(models_dir, 'captcha_model_best.h5'),
-            os.path.join(models_dir, 'captcha_model.h5')
-        ]
-        
-        import os
-        # Set environment variable for Keras 3 compatibility
-        os.environ['TF_USE_LEGACY_KERAS'] = '0'
-        
-        for path in model_paths_to_try:
-            try:
-                abs_path = os.path.abspath(path)
-                print(f"🔍 Trying to load model from: {abs_path}")
-                if os.path.exists(abs_path):
-                    print(f"   File exists: {os.path.getsize(abs_path)} bytes")
-                    
-                    # For .keras files (Keras 3 format), load directly
-                    if path.endswith('.keras'):
-                        try:
-                            # Use tf.keras.models.load_model with Keras 3 support
-                            import tensorflow as tf
-                            self.model = tf.keras.models.load_model(abs_path, compile=False)
-                            print(f"✓ Loaded Keras 3 model from {path}")
-                            break
-                        except Exception as e:
-                            print(f"   Keras 3 loading failed: {str(e)[:150]}")
-                            continue
-                    else:
-                        # For .h5 files, use standard loading
-                        self.model = keras.models.load_model(abs_path, compile=False)
-                        print(f"✓ Loaded model from {path}")
-                        break
-                else:
-                    print(f"   File not found at: {abs_path}")
-            except Exception as e:
-                print(f"   Error loading {path}: {str(e)[:200]}")
-                continue
-        
-        if self.model is None:
-            print(f"⚠️  Warning: Captcha model not available yet.")
-            print(f"   Please place trained model in: {models_dir}")
-            print(f"   Captcha solving will fail until model is available.")
-        
-        # Load character mappings
+    """
+    Small compatibility wrapper used by other modules as a fallback solver.
+    If the AI recognizer is available it will use it, otherwise it will try
+    an optional pytesseract fallback (only if installed). Returns an empty
+    string on failure so callers can continue with other fallbacks.
+    """
+    def __init__(self):
+        # Reuse the global recognizer if present
         try:
-            with open(char_map_path, 'r') as f:
-                self.char_to_int = json.load(f)
-            print(f"✓ Loaded char_to_int mapping: {len(self.char_to_int)} characters")
-        except Exception as e:
-            print(f"⚠️  Warning: char_to_int.json not found")
-        
-        try:
-            with open(int_char_path, 'r') as f:
-                self.int_to_char = json.load(f)
-            print(f"✓ Loaded int_to_char mapping")
-        except Exception as e:
-            # Create reverse mapping if int_to_char not found
-            if self.char_to_int:
-                self.int_to_char = {str(v): k for k, v in self.char_to_int.items()}
-                print(f"✓ Created int_to_char mapping from char_to_int")
-        
-        print(f"✓ Captcha solver initialized (Model: {'Available' if self.model else 'Missing'})")
-    
-    def preprocess_image(self, image_bytes):
-        """Preprocess the captcha image for model prediction
-        
-        Steps:
-        1. Convert bytes to PIL Image
-        2. Convert to grayscale
-        3. Resize to 80x160 (height x width)
-        4. Normalize to [0, 1]
-        5. Add batch and channel dimensions
-        
-        Returns: numpy array of shape (1, 80, 160, 1)
-        """
-        # Convert bytes to image
-        image = Image.open(io.BytesIO(image_bytes))
-        
-        # Convert to RGB first (in case it's already grayscale or RGBA)
-        if image.mode != 'RGB':
-            image = image.convert('RGB')
-        
-        # Convert to numpy array
-        img_array = np.array(image)
-        
-        # Convert RGB to grayscale
-        gray = cv2.cvtColor(img_array, cv2.COLOR_RGB2GRAY)
-        
-        # Resize to model input size: 80x160 (height, width)
-        # Note: cv2.resize takes (width, height) as parameter
-        img_resized = cv2.resize(gray, (self.img_width, self.img_height))
-        
-        # Normalize pixel values to [0, 1]
-        img_normalized = img_resized.astype(np.float32) / 255.0
-        
-        # Add batch dimension and channel dimension: (1, 80, 160, 1)
-        img_final = np.expand_dims(img_normalized, axis=0)  # Add batch
-        img_final = np.expand_dims(img_final, axis=-1)      # Add channel
-        
-        return img_final
-    
-    def decode_prediction(self, prediction):
-        """Decode the model prediction to text using CTC decoder
-        
-        The model outputs logits of shape (batch_size, sequence_length, num_classes)
-        We use CTC greedy decoder to convert to text
-        
-        Args:
-            prediction: Model output of shape (1, sequence_length, num_classes)
-            
-        Returns:
-            str: Decoded CAPTCHA text (exactly 6 characters)
-        """
-        # Use CTC greedy decoder
-        input_length = tf.fill((prediction.shape[0],), prediction.shape[1])
-        
-        # Decode using TensorFlow's CTC decoder
-        decoded, _ = tf.keras.backend.ctc_decode(
-            prediction,
-            input_length=input_length,
-            greedy=True
-        )
-        
-        # Get the decoded sequence
-        decoded_ints = decoded[0][0].numpy()
-        
-        print(f"🔍 Raw CTC output: {decoded_ints}")
-        
-        # Convert indices to characters
-        captcha_text = ''
-        for x in decoded_ints:
-            idx = int(x)
-            
-            # Stop at blank token (-1) or when we have enough characters
-            if idx == -1 or len(captcha_text) >= self.captcha_length:
-                break
-                
-            key = str(idx)
-            if key in self.int_to_char:
-                char = self.int_to_char[key]
-                captcha_text += char
-                print(f"   {idx} ({key}) → '{char}'")
-            else:
-                print(f"   {idx} ({key}) → SKIP (not in mapping)")
-        
-        # Pad with spaces if too short (shouldn't happen with 100% accuracy)
-        if len(captcha_text) < self.captcha_length:
-            print(f"⚠️  Warning: Only got {len(captcha_text)} chars, padding...")
-            captcha_text = captcha_text.ljust(self.captcha_length)
-        
-        # Trim if too long (shouldn't happen)
-        captcha_text = captcha_text[:self.captcha_length]
-        
-        print(f"✓ Final captcha: '{captcha_text}' (length: {len(captcha_text)})")
-        
-        return captcha_text
-    
+            self.recognizer = captcha_recognizer if 'captcha_recognizer' in globals() and captcha_recognizer.model_loaded else None
+        except Exception:
+            self.recognizer = None
+
     def solve(self, image_bytes):
-        """
-        Solve the captcha from image bytes
-        
-        Args:
-            image_bytes: Raw bytes of the captcha image
-            
-        Returns:
-            str: Predicted captcha text (or None if model not available)
-        """
-        # Check if model is available
-        if self.model is None:
-            print("⚠️  Captcha model not available. Manual captcha solving needed.")
-            print("   Please retrain the model and place it in the project directory.")
-            return None
-        
-        # Check if character mappings are available
-        if self.int_to_char is None or self.char_to_int is None:
-            print("⚠️  Character mappings not available.")
-            return None
-        
+        """Return a 6-char (or configured length) text string or empty string."""
+        # Try AI recognizer first
         try:
-            print(f"🔍 Captcha image size: {len(image_bytes)} bytes")
+            if self.recognizer:
+                res = self.recognizer.recognize(image_bytes)
+                if res.get('success') and res.get('text'):
+                    return res.get('text')
+        except Exception:
+            pass
+
+        # Optional OCR fallback using pytesseract if available
+        logs_dir = os.path.join(os.path.dirname(__file__), 'logs')
+        os.makedirs(logs_dir, exist_ok=True)
+
+        try:
+            import pytesseract
+        except Exception:
+            # pytesseract not installed -> save image for debugging and return empty
+            try:
+                ts = int(time.time() * 1000)
+                debug_path = os.path.join(logs_dir, f'captcha_no_ocr_{ts}.png')
+                with open(debug_path, 'wb') as f:
+                    f.write(image_bytes)
+                print(f"⚠️  pytesseract not available; saved captcha to {debug_path}")
+            except Exception:
+                pass
+            return ''
+
+        # If pytesseract available, try a few preprocessing variants
+        try:
+            pil = Image.open(io.BytesIO(image_bytes)).convert('L')
+        except Exception:
+            return ''
+
+        # Build whitelist from recognizer if possible
+        whitelist = None
+        try:
+            if self.recognizer and getattr(self.recognizer, 'characters', None):
+                whitelist = ''.join(self.recognizer.characters)
+        except Exception:
+            whitelist = None
+
+        def try_ocr(img, psm=7, whitelist_chars=None):
+            cfg = f'--psm {psm}'
+            if whitelist_chars:
+                # configure tesseract whitelist
+                cfg += f" -c tessedit_char_whitelist={whitelist_chars}"
+            try:
+                return pytesseract.image_to_string(img, config=cfg)
+            except Exception:
+                try:
+                    return pytesseract.image_to_string(img)
+                except Exception:
+                    return ''
+
+        variants = []
+        # original resized to reasonable width for OCR
+        variants.append(pil.resize((max(100, pil.width * 2), max(30, pil.height * 2))))
+        # thresholded
+        variants.append(variants[0].point(lambda p: 255 if p > 128 else 0))
+        # inverted
+        variants.append(Image.fromarray(255 - np.array(variants[0], dtype=np.uint8)))
+
+        # try variants with whitelist first
+        for img_variant in variants:
+            raw = try_ocr(img_variant, psm=7, whitelist_chars=whitelist)
+            cleaned = ''.join(re.findall(r'[A-Za-z0-9]+', raw))
+            if cleaned:
+                return cleaned[: (self.recognizer.captcha_length if self.recognizer else 6)]
+
+        # try without whitelist and different psm modes
+        for psm in (7, 8, 6):
+            raw = try_ocr(variants[0], psm=psm, whitelist_chars=None)
+            cleaned = ''.join(re.findall(r'[A-Za-z0-9]+', raw))
+            if cleaned:
+                return cleaned[: (self.recognizer.captcha_length if self.recognizer else 6)]
+
+        # All OCR attempts failed - save debug image and return empty
+        try:
+            ts = int(time.time() * 1000)
+            debug_path = os.path.join(logs_dir, f'captcha_failed_{ts}.png')
+            pil.save(debug_path)
+            print(f"✗ OCR failed for captcha; saved debug image to {debug_path}")
+        except Exception:
+            pass
+
+        return ''
+
+
+# ============================================================================
+# INITIALIZE CAPTCHA RECOGNIZER
+# ============================================================================
+
+# Default model paths (adjust as needed)
+MODEL_DIR = os.path.join(os.path.dirname(__file__), 'models')
+MODEL_PATH = os.path.join(MODEL_DIR, 'captcha_model_best.keras')
+CONFIG_PATH = os.path.join(MODEL_DIR, 'model_config.json')
+
+# Initialize recognizer (will gracefully fail if model not available)
+captcha_recognizer = CAPTCHARecognizer(MODEL_PATH, CONFIG_PATH)
+
+
+# ============================================================================
+# API ENDPOINTS
+# ============================================================================
+
+@app.route('/api/health', methods=['GET'])
+def health_check():
+    """Health check endpoint with model status"""
+    return jsonify({
+        'status': 'ok',
+        'message': 'VTU Results API is running',
+        'captcha_model_loaded': captcha_recognizer.model_loaded,
+        'model_accuracy': captcha_recognizer.config.get('char_accuracy', 0) * 100 if captcha_recognizer.config else 0
+    })
+
+
+@app.route('/api/model-info', methods=['GET'])
+def model_info():
+    """Get information about the loaded CAPTCHA model"""
+    if not captcha_recognizer.model_loaded:
+        return jsonify({
+            'success': False,
+            'error': 'Model not loaded'
+        }), 503
+    
+    return jsonify({
+        'success': True,
+        'model_info': {
+            'img_height': captcha_recognizer.img_height,
+            'img_width': captcha_recognizer.img_width,
+            'captcha_length': captcha_recognizer.captcha_length,
+            'num_characters': len(captcha_recognizer.characters),
+            'character_set': captcha_recognizer.characters,
+            'char_accuracy': captcha_recognizer.config.get('char_accuracy', 0) * 100,
+            'full_accuracy': captcha_recognizer.config.get('full_accuracy', 0) * 100
+        }
+    })
+
+
+@app.route('/api/recognize-captcha', methods=['POST'])
+def recognize_captcha():
+    """
+    Recognize CAPTCHA from image
+    
+    Request body:
+        {
+            "image": "base64_encoded_image_string"
+        }
+    """
+    if not captcha_recognizer.model_loaded:
+        return jsonify({
+            'success': False,
+            'error': 'CAPTCHA recognition model not available'
+        }), 503
+    
+    try:
+        data = request.get_json()
+        
+        if 'image' not in data:
+            return jsonify({
+                'success': False,
+                'error': 'No image provided'
+            }), 400
+        
+        # Recognize CAPTCHA
+        result = captcha_recognizer.recognize_from_base64(data['image'])
+        
+        if result['success']:
+            return jsonify({
+                'success': True,
+                'captcha_text': result['text'],
+                'confidence': result['confidence'],
+                'length': result['length']
+            })
+        else:
+            return jsonify({
+                'success': False,
+                'error': result.get('error', 'Recognition failed')
+            }), 500
             
-            # Preprocess the image
-            processed_image = self.preprocess_image(image_bytes)
-            print(f"✓ Image preprocessed: shape {processed_image.shape}")
+    except Exception as e:
+        return jsonify({
+            'success': False,
+            'error': str(e)
+        }), 500
+
+
+@app.route('/api/exams', methods=['GET'])
+def get_exams():
+    """Get list of available exams"""
+    try:
+        fetcher = VTUResultsFetcher(headless=True)
+        fetcher.setup_driver()
+        
+        exams = fetcher.get_available_exams()
+        
+        fetcher.close()
+        
+        return jsonify({
+            'success': True,
+            'exams': exams
+        })
+        
+    except Exception as e:
+        import traceback
+        error_details = traceback.format_exc()
+        print(f"Error in /api/exams: {error_details}")
+        return jsonify({
+            'success': False,
+            'error': str(e),
+            'details': error_details
+        }), 500
+
+
+@app.route('/api/check-exam', methods=['POST'])
+def check_exam():
+    """Check if an exam requires type/branch selection"""
+    try:
+        data = request.get_json()
+        exam_url = data.get('exam_url')
+        
+        fetcher = VTUResultsFetcher(headless=True)
+        fetcher.setup_driver()
+        
+        # Navigate to exam
+        if not fetcher.select_exam(exam_url):
+            fetcher.close()
+            return jsonify({'success': False, 'error': 'Failed to navigate to exam'}), 500
+        
+        # Check page type
+        page_type = fetcher.check_page_type()
+        
+        if page_type == 'exam_type_selection':
+            # Get types and branches
+            types_and_branches = fetcher.get_exam_types_and_branches()
             
-            # Make prediction
-            prediction = self.model.predict(processed_image, verbose=0)
-            print(f"✓ Model prediction done: shape {prediction.shape}")
+            fetcher.close()
+            return jsonify({
+                'success': True,
+                'requires_selection': True,
+                'types': types_and_branches['types'],
+                'branches': types_and_branches['branches']
+            })
+        elif page_type == 'usn_input':
+            # Direct USN page
+            fetcher.close()
+            return jsonify({'success': True, 'requires_selection': False})
+        else:
+            fetcher.close()
+            return jsonify({'success': False, 'error': 'Unknown page type'}), 500
             
-            # Decode prediction
-            captcha_text = self.decode_prediction(prediction)
-            print(f"✓ Captcha predicted: {captcha_text} (length: {len(captcha_text)})")
+    except Exception as e:
+        import traceback
+        print(f"Error in /api/check-exam: {traceback.format_exc()}")
+        return jsonify({'success': False, 'error': str(e)}), 500
+
+
+@app.route('/api/validate-usn', methods=['POST'])
+def validate_usn():
+    """Validate USN format"""
+    data = request.get_json()
+    usn = data.get('usn', '').strip().upper()
+    
+    # USN format: #@@##@@###
+    usn_pattern = r'^\d[A-Z]{2}\d{2}[A-Z]{2}\d{3}$'
+    
+    is_valid = bool(re.match(usn_pattern, usn))
+    
+    return jsonify({
+        'valid': is_valid,
+        'usn': usn,
+        'message': 'Valid USN format' if is_valid else 'Invalid USN format. Expected: #@@##@@### (e.g., 4PA23CS102)'
+    })
+
+
+@app.route('/api/fetch-results', methods=['POST'])
+def fetch_results():
+    """
+    Fetch results for a given USN and exam with AI CAPTCHA recognition
+    
+    Request body:
+        {
+            "usn": "1XX20XX999",
+            "exam_url": "exam_url_string",
+            "exam_type": "lgm-1" (optional),
+            "fetch_details": true (optional),
+            "download": false (optional),
+            "use_ai_captcha": true (optional, default: true if model loaded)
+        }
+    """
+    try:
+        data = request.get_json()
+        usn = data.get('usn', '').strip().upper()
+        exam_url = data.get('exam_url')
+        exam_type = data.get('exam_type')
+        fetch_details = data.get('fetch_details', True)
+        download = data.get('download', False)
+        use_ai_captcha = data.get('use_ai_captcha', captcha_recognizer.model_loaded)
+        
+        # Validate USN
+        usn_pattern = r'^\d[A-Z]{2}\d{2}[A-Z]{2}\d{3}$'
+        if not re.match(usn_pattern, usn):
+            return jsonify({
+                'success': False,
+                'error': 'Invalid USN format'
+            }), 400
+        
+        # Initialize fetcher with AI CAPTCHA if available
+        if use_ai_captcha and captcha_recognizer.model_loaded:
+            fetcher = VTUResultsFetcher(
+                headless=True,
+                captcha_recognizer=captcha_recognizer
+            )
+        else:
+            fetcher = VTUResultsFetcher(headless=True)
+        
+        fetcher.setup_driver()
+        
+        # Navigate to exam
+        if not fetcher.select_exam(exam_url):
+            fetcher.close()
+            return jsonify({
+                'success': False,
+                'error': 'Failed to navigate to exam page'
+            }), 500
+        
+        # Check page type
+        page_type = fetcher.check_page_type()
+        
+        # Handle exam type/branch selection
+        if page_type == 'exam_type_selection' and exam_type:
+            if not fetcher.select_first_branch_in_type(exam_type):
+                fetcher.close()
+                return jsonify({
+                    'success': False,
+                    'error': 'Failed to navigate to exam page'
+                }), 500
+            page_type = fetcher.check_page_type()
+        
+        # If still at exam type selection
+        if page_type == 'exam_type_selection':
+            types_and_branches = fetcher.get_exam_types_and_branches()
+            fetcher.close()
+            return jsonify({
+                'success': False,
+                'requires_selection': True,
+                'types': types_and_branches['types']
+            })
+        
+        # If another exam selection is required
+        if page_type == 'exam_selection':
+            sub_exams = fetcher.get_available_exams()
+            fetcher.close()
+            return jsonify({
+                'success': False,
+                'requires_sub_exam': True,
+                'sub_exams': sub_exams
+            })
+        
+        # Submit form with AI CAPTCHA recognition
+        submit_result = fetcher.submit_usn_and_captcha(usn)
+        
+        if 'error' in submit_result:
+            fetcher.close()
+            return jsonify({
+                'success': False,
+                'error': submit_result['error'],
+                'message': submit_result.get('message', ''),
+                'captcha_attempts': submit_result.get('attempts', 0)
+            }), 400
+        
+        # Extract results
+        results = fetcher.extract_results(fetch_details=fetch_details)
+        
+        if not results:
+            fetcher.close()
+            return jsonify({
+                'success': False,
+                'error': 'Failed to extract results'
+            }), 500
+        
+        # Download if requested
+        if download:
+            fetcher.download_result()
+        
+        fetcher.close()
+        
+        return jsonify({
+            'success': True,
+            'results': results,
+            'ai_captcha_used': use_ai_captcha and captcha_recognizer.model_loaded,
+            'captcha_confidence': submit_result.get('captcha_confidence', 0.0)
+        })
+        
+    except Exception as e:
+        import traceback
+        print(f"Error in /api/fetch-results: {traceback.format_exc()}")
+        return jsonify({
+            'success': False,
+            'error': str(e)
+        }), 500
+
+
+@app.route('/api/select-branch', methods=['POST'])
+def select_branch():
+    """Select a branch and get the next level of exams"""
+    try:
+        data = request.get_json()
+        exam_url = data.get('exam_url')
+        branch_url = data.get('branch_url')
+        
+        fetcher = VTUResultsFetcher(headless=True)
+        fetcher.setup_driver()
+        
+        # Navigate to main exam
+        if not fetcher.select_exam(exam_url):
+            fetcher.close()
+            return jsonify({
+                'success': False,
+                'error': 'Failed to navigate to exam'
+            }), 500
+        
+        # Click the branch panel
+        if not fetcher.select_branch(branch_url):
+            fetcher.close()
+            return jsonify({
+                'success': False,
+                'error': 'Failed to select branch'
+            }), 500
+        
+        # Check what page we're on now
+        page_type = fetcher.check_page_type()
+        
+        if page_type == 'exam_selection':
+            sub_exams = fetcher.get_available_exams()
+            fetcher.close()
+            return jsonify({
+                'success': True,
+                'requires_final_selection': True,
+                'exams': sub_exams
+            })
+        elif page_type == 'usn_input':
+            fetcher.close()
+            return jsonify({
+                'success': True,
+                'ready': True
+            })
+        else:
+            fetcher.close()
+            return jsonify({
+                'success': False,
+                'error': 'Unknown page type'
+            }), 500
             
-            return captcha_text
-            
-        except Exception as e:
-            import traceback
-            print(f"✗ Error solving captcha: {str(e)}")
-            print(f"✗ Traceback: {traceback.format_exc()}")
-            return None
+    except Exception as e:
+        import traceback
+        print(f"Error in /api/select-branch: {traceback.format_exc()}")
+        return jsonify({
+            'success': False,
+            'error': str(e)
+        }), 500
+
+
+@app.route('/api/sub-exams', methods=['POST'])
+def get_sub_exams():
+    """Get sub-exams for a selected exam"""
+    try:
+        data = request.get_json()
+        exam_url = data.get('exam_url')
+        
+        fetcher = VTUResultsFetcher(headless=True)
+        fetcher.setup_driver()
+        
+        # Navigate to exam
+        fetcher.select_exam(exam_url)
+        
+        # Get sub-exams
+        sub_exams = fetcher.get_available_exams()
+        
+        fetcher.close()
+        
+        return jsonify({
+            'success': True,
+            'sub_exams': sub_exams
+        })
+        
+    except Exception as e:
+        import traceback
+        print(f"Error in /api/sub-exams: {traceback.format_exc()}")
+        return jsonify({
+            'success': False,
+            'error': str(e)
+        }), 500
+
+
+# ============================================================================
+# MAIN
+# ============================================================================
+
+if __name__ == '__main__':
+    print("="*70)
+    print("VTU Results Fetcher API with AI CAPTCHA Recognition")
+    print("="*70)
+    print(f"Server starting on http://localhost:5000")
+    print(f"CAPTCHA Model Status: {'✓ LOADED' if captcha_recognizer.model_loaded else '✗ NOT LOADED'}")
+    if captcha_recognizer.model_loaded:
+        print(f"Model Accuracy: {captcha_recognizer.config.get('char_accuracy', 0)*100:.2f}%")
+    print("="*70)
+    print()
+    
+    # Run server
+    app.run(debug=False, host='0.0.0.0', port=5000)

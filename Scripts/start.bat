@@ -4,8 +4,8 @@ echo Starting VTU Results Fetcher
 echo ====================================
 echo.
 
-echo Starting Flask Backend...
-start cmd /k "title Backend Server && cd ..\backend\python && python api.py"
+echo Starting Flask Backend in conda env 'tfenv'...
+start cmd /k "title Backend Server && call conda activate tfenv && cd ..\backend\python && python api.py"
 
 timeout /t 3 /nobreak >nul
 
